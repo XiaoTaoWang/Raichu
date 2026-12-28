@@ -262,13 +262,13 @@ def combine_weights(weights_by_window, ini_weights):
 
     weights = np.zeros_like(ini_weights)
     for s, e in sorted(weights_by_window):
+        win = weights_by_window[(s, e)][0]
         for i in range(s, e):
-            if weights[i] == 0:
-                weights[i] = weights_by_window[(s,e)][0][i-s]
-            elif weights[i] is np.nan:
-                weights[i] = weights_by_window[(s,e)][0][i-s]
-            else:
-                weights[i] = (weights[i] + weights_by_window[(s,e)][0][i-s]) / 2
+            val = win[i - s]
+            if weights[i] == 0 or np.isnan(weights[i]):
+                weights[i] = val
+            elif not np.isnan(val):
+                weights[i] = (weights[i] + val) / 2
     
     return weights
 
