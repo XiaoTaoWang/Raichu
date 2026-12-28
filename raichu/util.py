@@ -132,10 +132,10 @@ def extract_valid_pixels(M, Ed, valid_cols, start_diag=0, top_per=99, bottom_per
     # input Ed: the average contact frequency at each genomic distance
     # top_per: percentile of the upper bound O/E value
     # bottom_per: percentile of the lower bound O/E value
-    x_arr = np.array([], dtype=np.int32)
-    y_arr = np.array([], dtype=np.int32)
-    data = np.array([], dtype=np.float64)
-    OE = np.array([], dtype=np.float64)
+    xs = []
+    ys = []
+    ds = []
+    oes = []
     maxd = max(Ed)
     idx = np.arange(M.shape[0]).astype(np.int32)
     # starting from distance 0 will make the result contain more stripes
@@ -150,22 +150,127 @@ def extract_valid_pixels(M, Ed, valid_cols, start_diag=0, top_per=99, bottom_per
                 xi = idx[:-i]
                 yi = idx[i:]
                 valid = valid_cols[:-i] * valid_cols[i:]
-            oe = diag / Ed[i]
             mask = (diag > 0) & valid
-            x_arr = np.r_[x_arr, xi[mask]]
-            y_arr = np.r_[y_arr, yi[mask]]
-            OE = np.r_[OE, oe[mask]]
-            data = np.r_[data, diag[mask]]
-    
+            if mask.any():
+                d_m = diag[mask]
+                xs.append(xi[mask])
+                ys.append(yi[mask])
+                ds.append(d_m)
+                oes.append(d_m / Ed[i])
+
+    if xs:
+        x_arr = np.concatenate(xs)
+        y_arr = np.concatenate(ys)
+        data = np.concatenate(ds).astype(np.float64, copy=False)
+        OE = np.concatenate(oes)
+    else:
+        x_arr = np.empty(0, dtype=np.int32)
+        y_arr = np.empty(0, dtype=np.int32)
+        data = np.empty(0, dtype=np.float64)
+        OE = np.empty(0, dtype=np.float64)
+
     top_v = np.percentile(OE, top_per)
     bottom_v = np.percentile(OE, bottom_per)
     mask = (OE > bottom_v) & (OE < top_v)
     x_arr = x_arr[mask]
     y_arr = y_arr[mask]
     data = data[mask]
-    coords = np.r_['1,2,0', x_arr, y_arr]
+    coords = np.column_stack((x_arr, y_arr)).astype(np.int32, copy=False)
 
     return coords, data
+
+
+def _build_ed_array(Ed):
+    ed_arr = np.zeros(max(Ed) + 1, dtype=np.float64)
+    for k, v in Ed.items():
+        ed_arr[k] = v
+    return ed_arr
+
+
+def prepare_chromosome_windows(clr, chrom, Ed, ws_bin, included_bins, ndiag):
+    """Prepare per-window optimization inputs for a chromosome using O(log N) slicing."""
+    M = clr.matrix(balance=False, sparse=True).fetch(chrom).tocsr()
+    indices = clr.bins().fetch(chrom).index.values
+    ini_weights, valid_cols = initialize_weights(M, included_bins)
+    ini_weights[ini_weights > 0] = np.log10(ini_weights[ini_weights > 0])
+    coords, data = extract_valid_pixels(M, Ed, valid_cols, start_diag=ndiag)
+    ws_bp = ws_bin * clr.binsize
+    if included_bins is None:
+        queue = split_chromosome(clr, chrom, ws_bp)
+    else:
+        queue = extract_valid_regions(clr, included_bins, ws_bp)
+
+    ed_arr = _build_ed_array(Ed)
+    order = np.argsort(coords[:, 0], kind='mergesort')
+    c0_sorted = coords[order, 0]
+
+    active_windows = []
+    skipped = {}
+    for s, e in queue:
+        ini_weights_ = ini_weights[s:e]
+        rl = e - s
+        if (valid_cols[s:e].sum() / rl < 0.1) and (included_bins is None):
+            weights_ = ini_weights_.copy() * np.nan
+            skipped[(s, e)] = [weights_, None]
+            continue
+        lo = int(np.searchsorted(c0_sorted, s, side='left'))
+        hi = int(np.searchsorted(c0_sorted, e, side='left'))
+        cand_idx = order[lo:hi]
+        cand_idx = cand_idx[coords[cand_idx, 1] < e]
+        cand_idx.sort()  # preserve exact diagonal-major pixel order
+        coords_ = np.ascontiguousarray(coords[cand_idx] - s, dtype=np.int32)
+        data_ = np.ascontiguousarray(data[cand_idx], dtype=np.float64)
+        Earr_ = np.ascontiguousarray(ed_arr[coords_[:, 1] - coords_[:, 0]], dtype=np.float64)
+        active_windows.append((chrom, s, e, ini_weights_.copy(), data_, coords_, Earr_))
+
+    counts = Counter(coords.ravel())
+    return indices, ini_weights, counts, skipped, active_windows
+
+
+def _solve_window(chrom, s, e, ini_weights_, data_, coords_, Earr_, lb, ub, maxiter, n_threads):
+    numba.set_num_threads(n_threads)
+    weights_, _ = optimize_by_dual_annealing(ini_weights_, data_, coords_, Earr_, lb, ub, maxiter)
+    return chrom, s, e, weights_
+
+
+def finalize_chromosome_weights(collect, ini_weights, counts, min_nnz):
+    weights = combine_weights(collect, ini_weights)
+    for i in range(len(weights)):
+        if counts[i] < min_nnz:
+            weights[i] = np.nan
+    return weights
+
+
+def run_window_parallel(clr, chroms, Ed, ws_bin, included_bins, ndiag, lb, ub, maxiter, min_nnz, nproc, n_threads):
+    """Optimize all sliding windows across all chromosomes in a single parallel worker pool."""
+    logger = logging.getLogger()
+    chrom_meta = {}
+    all_tasks = []
+    for chrom in chroms:
+        inc = None if included_bins is None else included_bins[chrom]
+        indices, ini_weights, counts, skipped, active_windows = prepare_chromosome_windows(
+            clr, chrom, Ed, ws_bin, inc, ndiag
+        )
+        chrom_meta[chrom] = (indices, ini_weights, counts, skipped)
+        all_tasks.extend(active_windows)
+
+    results = Parallel(n_jobs=nproc, batch_size='auto')(
+        delayed(_solve_window)(chrom, s, e, iw, d, c, ea, lb, ub, maxiter, n_threads)
+        for chrom, s, e, iw, d, c, ea in all_tasks
+    )
+
+    by_chrom = {chrom: dict(chrom_meta[chrom][3]) for chrom in chroms}
+    for chrom, s, e, weights_ in results:
+        by_chrom[chrom][(s, e)] = [weights_, None]
+
+    out = []
+    for chrom in chroms:
+        indices, ini_weights, counts, _ = chrom_meta[chrom]
+        weights = finalize_chromosome_weights(by_chrom[chrom], ini_weights, counts, min_nnz)
+        logger.info('Chromosome {0} .. Done'.format(chrom))
+        out.append((weights, indices))
+    return out
+
 
 def pipeline(clr, chrom, Ed, ws_bin, included_bins, ndiag, lb, ub, maxiter, min_nnz, n_threads):
 
@@ -176,50 +281,19 @@ def pipeline(clr, chrom, Ed, ws_bin, included_bins, ndiag, lb, ub, maxiter, min_
     # maxiter: the maximum number of global search iterations for dual annealing
     numba.set_num_threads(n_threads)
     logger = logging.getLogger()
-    M = clr.matrix(balance=False, sparse=True).fetch(chrom).tocsr()
-    indices = clr.bins().fetch(chrom).index.values
-    ini_weights, valid_cols = initialize_weights(M, included_bins)
-    ini_weights[ini_weights>0] = np.log10(ini_weights[ini_weights>0])
-    coords, data = extract_valid_pixels(M, Ed, valid_cols, start_diag=ndiag)
-    # optimize the weights in sliding windows
-    ws_bp = ws_bin * clr.binsize # window size in the unit of base pairs
-    if included_bins is None:
-        queue = split_chromosome(clr, chrom, ws_bp)
-    else:
-        queue = extract_valid_regions(clr, included_bins, ws_bp)
+    indices, ini_weights, counts, skipped, active_windows = prepare_chromosome_windows(
+        clr, chrom, Ed, ws_bin, included_bins, ndiag
+    )
 
-    collect = {}
-    for s, e in queue:
-        #print('current region: {0}:{1}-{2}'.format(chrom, s*clr.binsize, e*clr.binsize))
-        #time_start = time.time()
-        ini_weights_ = ini_weights[s:e]
-        mask = (coords[:,0] >= s) & (coords[:,1] < e)
-        rl = e - s
-        if (valid_cols[s:e].sum() / rl < 0.1) and (included_bins is None):
-            # skip regions with very few data points
-            weights_ = ini_weights_.copy() * np.nan
-            collect[(s, e)] = [weights_, None]
-            continue
-        coords_ = coords[mask] - s
-        data_ = data[mask]
-        Earr_ = np.array([Ed[i[1]-i[0]] for i in coords_], dtype=np.float64)
-        #obj_ini = eval_func(ini_weights_, data_, coords_, Earr_)
+    collect = dict(skipped)
+    for _, s, e, ini_weights_, data_, coords_, Earr_ in active_windows:
         weights_, ret = optimize_by_dual_annealing(ini_weights_, data_, coords_, Earr_,
                                                    lb, ub, maxiter)
         collect[(s, e)] = [weights_, ret]
-        #elapse = time.time() - time_start
-        #print('{0}s elapsed, eval func {1} -> {2}'.format(elapse, obj_ini, ret.fun))
-    
-    weights = combine_weights(collect, ini_weights)
-    # count the number of data points for each bin
-    counts = Counter(coords.ravel())
-    # remove bins with <min_nnz data points
-    for i in range(len(weights)):
-        if counts[i] < min_nnz:
-            weights[i] = np.nan
-    
+
+    weights = finalize_chromosome_weights(collect, ini_weights, counts, min_nnz)
     logger.info('Chromosome {0} .. Done'.format(chrom))
-    
+
     return weights, indices
 
 def split_chromosome(clr, chrom, window_size):

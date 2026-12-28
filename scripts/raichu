@@ -50,8 +50,8 @@ def getargs():
                         help='''Upper bound value of the search space.''')
     parser.add_argument('-p', '--nproc', default=4, type=int,
                         help='Number of processes to be allocated.')
-    parser.add_argument('-t', '--threads', default=2, type=int,
-                        help='Number of threads.')
+    parser.add_argument('-t', '--threads', default=1, type=int,
+                        help='Number of Numba threads per worker process (1 recommended to avoid thread contention across sliding windows).')
     parser.add_argument('-n', '--name', default='obj_weight',
                         help='''Name of the column to write to.''')
     parser.add_argument('-f', '--force', action = 'store_true',
@@ -114,8 +114,7 @@ def run():
         import cooler
         import numpy as np
         from raichu import util
-        from raichu.util import pipeline, calculate_expected, write_weights, load_BED
-        from joblib import Parallel, delayed
+        from raichu.util import run_window_parallel, calculate_expected, write_weights, load_BED
 
         #util.numba.set_num_threads(args.threads)
         
@@ -153,14 +152,10 @@ def run():
                 # initialize the bias vector
                 bias = np.zeros(clr.info['nbins'], dtype=np.float64)
                 logger.info('Optimizing the bias vector using dual annealing ...')
-                queue = []
-                for c in chroms:
-                    if included_bins is None:
-                        queue.append((clr, c, Ed, ws_bin, included_bins, ndiag, lb, ub, maxiter, min_nnz, n_threads))
-                    else:
-                        if c in included_bins:
-                            queue.append((clr, c, Ed, ws_bin, included_bins[c], ndiag, lb, ub, maxiter, min_nnz, n_threads))
-                collect = Parallel(n_jobs=nproc)(delayed(pipeline)(*i) for i in queue)
+                active_chroms = chroms if included_bins is None else [c for c in chroms if c in included_bins]
+                collect = run_window_parallel(
+                    clr, active_chroms, Ed, ws_bin, included_bins, ndiag, lb, ub, maxiter, min_nnz, nproc, n_threads
+                )
                 for weights, indices in collect:
                     bias[indices] = 1 / (10 ** weights)
                 write_weights(bias, cool_path, group_path, column_name)
