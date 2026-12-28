@@ -114,7 +114,7 @@ def initialize_weights(M, included_bins):
 
     logNzMarg = np.log(marg[marg>0])
     med_logNzMarg = np.median(logNzMarg)
-    dev_logNzMarg = cooler.balance.mad(logNzMarg)
+    dev_logNzMarg = np.median(np.abs(logNzMarg - med_logNzMarg))
     # MAD-max filter similar to cooler.balance
     cutoff = np.exp(med_logNzMarg - 5 * dev_logNzMarg)
     marg[marg<cutoff] = 0
